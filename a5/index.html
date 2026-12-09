@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Assignment 5: Dense & Local Optical Flow Estimation</title>
+    <link rel="stylesheet" href="../style.css">
+    <!-- MathJax Configuration to enable single $...$ inline delimiters -->
+    <script>
+        window.MathJax = {
+            tex: {
+                inlineMath: [['$', '$'], ['\\(', '\\)']],
+                displayMath: [['$$', '$$'], ['\\[', '\\]']]
+            }
+        };
+    </script>
+    <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>Assignment 5: Dense &amp; Local Optical Flow Estimation</h1>
+            <div class="subtitle">Preprocessing, Single-Scale Lucas&ndash;Kanade, and Global Horn&ndash;Schunck Algorithms</div>
+        </header>
+
+        <!-- SECTION 1: PREPROCESSING -->
+        <section class="section">
+            <h2>Section 1: Dataset Overview &amp; Preprocessing Pipeline</h2>
+            <p><strong>Overview:</strong> Implemented a standardized preprocessing and derivative pipeline across all three benchmark datasets—<code>SYNTH</code> (<code>synth_000.pgm</code>, <code>synth_001.pgm</code>), <code>SPHERE</code> (<code>sphere.0.ppm</code>, <code>sphere.1.ppm</code>, ignoring auxiliary <code>.pcm</code> files), and <code>CORRIDOR</code> (<code>bt.000.pgm</code>, <code>bt.001.pgm</code>)—based on the linearized Brightness Constancy Assumption:</p>
+            <p style="text-align: center;">$$I(x + u, y + v, t + 1) \approx I(x, y, t) + I_x u + I_y v + I_t \implies I_x u + I_y v + I_t = 0$$</p>
+
+            <div class="key-learning-box">
+                <h4>Preprocessing Modifications &amp; Derivative Estimation:</h4>
+                <ul>
+                    <li><strong>Grayscale &amp; Intensity Mapping:</strong> All image pairs were converted to single-channel grayscale and mapped to floating-point intensities in $[0, 1]$, as required by the specification.</li>
+                    <li><strong>Pre-Differentiation Gaussian Smoothing:</strong> Each normalized frame was convolved with an isotropic Gaussian filter ($\sigma = 1.0$, nearest-border padding) to suppress high-frequency quantization noise and aliasing prior to computing finite-difference gradients.</li>
+                    <li><strong>Symmetric Spatial &amp; Temporal Derivatives:</strong> Spatial gradients $I_x$ and $I_y$ were estimated via <code>skimage.filters.sobel_v</code> and <code>sobel_h</code> averaged across frames $I_1$ and $I_2$, while the temporal gradient was computed as $I_t = I_2 - I_1$.</li>
+                </ul>
+            </div>
+
+            <table class="math-table">
+                <thead>
+                    <tr>
+                        <th>Dataset</th>
+                        <th>Image Pair</th>
+                        <th>Scene Motion Type</th>
+                        <th>LK Windows Tested</th>
+                        <th>HS Smoothness ($\lambda$)</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><strong>SYNTH</strong></td>
+                        <td><code>synth_000.pgm</code>, <code>synth_001.pgm</code></td>
+                        <td>Uniform synthetic texture translation</td>
+                        <td>$9 \times 9$, $15 \times 15$</td>
+                        <td>$25.0, 150.0, 500.0$</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SPHERE</strong></td>
+                        <td><code>sphere.0.ppm</code>, <code>sphere.1.ppm</code></td>
+                        <td>Rigid sphere rotation over diagonal striped background</td>
+                        <td>$15 \times 15$, $21 \times 21$</td>
+                        <td>$25.0, 150.0, 500.0$</td>
+                    </tr>
+                    <tr>
+                        <td><strong>CORRIDOR</strong></td>
+                        <td><code>bt.000.pgm</code>, <code>bt.001.pgm</code></td>
+                        <td>Forward camera translation (radial expansion)</td>
+                        <td>$15 \times 15$, $21 \times 21$</td>
+                        <td>$25.0, 150.0, 500.0$</td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>
+
+        <!-- SECTION 2: PART A - LUCAS-KANADE -->
+        <section class="section">
+            <h2>Part A: Single-Scale Lucas&ndash;Kanade Optical Flow</h2>
+            <p><strong>Overview:</strong> Implemented single-scale Lucas&ndash;Kanade optical flow via <code>optical_flow(I1, I2, windowSize, Ix, Iy, It, threshold=0.01)</code>, finding the constant displacement $(u, v)$ within each $w \times h$ window $W$ that minimizes the local sum-squared brightness constancy residual $\sum_{(x,y) \in W} (I_x u + I_y v + I_t)^2$. Setting the gradient with respect to $(u, v)$ to zero produces the $2 \times 2$ structure tensor system:</p>
+            <p style="text-align: center;">
+                $$A^T A \begin{bmatrix} u \\ v \end{bmatrix} = \begin{bmatrix} \sum I_x^2 & \sum I_x I_y \\ \sum I_x I_y & \sum I_y^2 \end{bmatrix} \begin{bmatrix} u \\ v \end{bmatrix} = -\begin{bmatrix} \sum I_x I_t \\ \sum I_y I_t \end{bmatrix} = A^T b$$
+            </p>
+
+            <div class="key-learning-box">
+                <h4>Part A Questions:</h4>
+                <ul>
+                    <li><strong>Why must $A^T A$ have rank 2? (The Aperture Problem):</strong> A single optical flow equation $I_x u + I_y v = -I_t$ provides only one linear constraint in two unknowns, determining only the normal velocity component parallel to the local intensity gradient $\nabla I = (I_x, I_y)^T$. To invert $A^T A$ uniquely for both $u$ and $v$, the window $W$ must contain gradients spanning at least two linearly independent directions (such as a corner or rich 2D texture), which guarantees $\text{rank}(A^T A) = 2$ and two strictly positive eigenvalues $\lambda_1 \ge \lambda_2 &gt; 0$. If $\text{rank}(A^T A) = 1$ (along a straight 1D edge, $\lambda_2 \approx 0$), motion tangent to the edge is unobservable (the aperture problem); if $\text{rank}(A^T A) = 0$ (a uniform region, $\lambda_1 \approx \lambda_2 \approx 0$), no motion can be inferred. Enforcing $\lambda_{\min} \ge 0.01$ rejects both ill-conditioned cases.</li>
+                    <li><strong>Modifications &amp; Thresholds Used:</strong> Used the eigenvalue threshold $\lambda_{\min} \ge 0.01$ (setting $u = v = 0$ where $\lambda_{\min} &lt; 0.01$ or $|\det(A^T A)| \le 10^{-12}$). Window sums were computed via <code>scipy.ndimage.uniform_filter</code> (<code>mode="constant", cval=0.0</code> multiplied by window area), and closed-form $2 \times 2$ eigenvalues were evaluated across the image grid. For quiver visualization, flow vectors were subsampled on a regular grid (<code>step=4</code>, <code>6</code>, or <code>8</code>) with <code>angles="xy", scale_units="xy", scale=0.25</code>.</li>
+                    <li><strong>Does Lucas&ndash;Kanade work well for these test images? If not, why?</strong>
+                        <br>&bull; <em>SYNTH (Works very well):</em> The synthetic random texture provides strong 2D intensity variation everywhere, yielding $98.1\%$–$100.0\%$ valid pixels and clean, uniform translational vectors ($\max = 1.041$–$1.145\text{ px}$).
+                        <br>&bull; <em>SPHERE (Works well on the sphere, masked on the background):</em> On the textured sphere surface, 2D intensity gradients produce a clean rotational flow field. However, the background consists of smooth, low-frequency diagonal stripes (1D edges), where $\lambda_{\min} &lt; 0.01$ due to the aperture problem—causing $54.4\%$–$59.4\%$ of pixels to be masked out.
+                        <br>&bull; <em>CORRIDOR (Partially well; challenged by textureless walls and large displacements):</em> High-contrast edges, floor markings ("OXFORD"), and door frames yield clear outward radial expansion from the focus of expansion. However, two limitations appear: (1) smooth, untextured walls fail the $\lambda_{\min} \ge 0.01$ check ($18.9\%$–$35.9\%$ masked), and (2) foreground displacements reach $\approx 16.3$–$16.4\text{ px}$, violating the small-motion Taylor linearization assumption of single-scale LK (which ideally requires coarse-to-fine image pyramids).
+                    </li>
+                    <li><strong>Trade-offs Between Small vs. Large Window Sizes:</strong>
+                        <br>&bull; <em>Small Windows (e.g., $9 \times 9$ on SYNTH, $15 \times 15$ on SPHERE/CORRIDOR):</em> Preserve sharper spatial localization and respect motion discontinuities at object boundaries, but include fewer gradient samples—making estimates noisier and causing more pixels near weak textures to fall below $\lambda_{\min} \ge 0.01$.
+                        <br>&bull; <em>Large Windows (e.g., $15 \times 15$ on SYNTH, $21 \times 21$ on SPHERE/CORRIDOR):</em> Aggregate more spatial gradient energy, boosting valid pixel coverage (from $98.1\% \to 100.0\%$ on <code>SYNTH</code>, $40.6\% \to 45.6\%$ on <code>SPHERE</code>, and $64.1\% \to 81.1\%$ on <code>CORRIDOR</code>) and suppressing derivative noise. However, larger windows violate the constant-velocity assumption when straddling motion boundaries (blurring flow across the rim of the rotating sphere) and slightly attenuate peak magnitudes on smooth fields.
+                    </li>
+                </ul>
+            </div>
+
+            <table class="math-table">
+                <thead>
+                    <tr>
+                        <th>Dataset</th>
+                        <th>Window Size</th>
+                        <th>Threshold ($\lambda_{\min}$)</th>
+                        <th>Active Pixels (%)</th>
+                        <th>Max Flow Magnitude</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><strong>SYNTH</strong></td>
+                        <td>$9 \times 9$</td>
+                        <td>$0.01$</td>
+                        <td>98.1%</td>
+                        <td>1.145</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SYNTH</strong></td>
+                        <td>$15 \times 15$</td>
+                        <td>$0.01$</td>
+                        <td>100.0%</td>
+                        <td>1.041</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SPHERE</strong></td>
+                        <td>$15 \times 15$</td>
+                        <td>$0.01$</td>
+                        <td>40.6%</td>
+                        <td>1.361</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SPHERE</strong></td>
+                        <td>$21 \times 21$</td>
+                        <td>$0.01$</td>
+                        <td>45.6%</td>
+                        <td>1.321</td>
+                    </tr>
+                    <tr>
+                        <td><strong>CORRIDOR</strong></td>
+                        <td>$15 \times 15$</td>
+                        <td>$0.01$</td>
+                        <td>64.1%</td>
+                        <td>16.282</td>
+                    </tr>
+                    <tr>
+                        <td><strong>CORRIDOR</strong></td>
+                        <td>$21 \times 21$</td>
+                        <td>$0.01$</td>
+                        <td>81.1%</td>
+                        <td>16.399</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <h3>SYNTH Comparisons ($9 \times 9$ vs. $15 \times 15$)</h3>
+            <div class="img-grid">
+                <div class="img-card">
+                    <img src="outputs/part_a/synth_9x9.png" alt="LK Flow SYNTH 9x9">
+                    <caption><strong>Figure 2.1:</strong> Lucas&ndash;Kanade on <code>SYNTH</code> ($9 \times 9$, 98.1% active pixels, max magnitude 1.145).</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_a/synth_15x15.png" alt="LK Flow SYNTH 15x15">
+                    <caption><strong>Figure 2.2:</strong> Lucas&ndash;Kanade on <code>SYNTH</code> ($15 \times 15$, 100.0% active pixels, max magnitude 1.041).</caption>
+                </div>
+            </div>
+
+            <h3>SPHERE Comparisons ($15 \times 15$ vs. $21 \times 21$)</h3>
+            <div class="img-grid">
+                <div class="img-card">
+                    <img src="outputs/part_a/sphere_15x15.png" alt="LK Flow SPHERE 15x15">
+                    <caption><strong>Figure 2.3:</strong> Lucas&ndash;Kanade on <code>SPHERE</code> ($15 \times 15$, 40.6% active pixels). Background 1D stripes are suppressed by $\lambda_{\min} \ge 0.01$.</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_a/sphere_21x21.png" alt="LK Flow SPHERE 21x21">
+                    <caption><strong>Figure 2.4:</strong> Lucas&ndash;Kanade on <code>SPHERE</code> ($21 \times 21$, 45.6% active pixels). Broader coverage near the sphere rim with mild boundary smoothing.</caption>
+                </div>
+            </div>
+
+            <h3>CORRIDOR Comparisons ($15 \times 15$ vs. $21 \times 21$)</h3>
+            <div class="img-grid">
+                <div class="img-card">
+                    <img src="outputs/part_a/corridor_15x15.png" alt="LK Flow CORRIDOR 15x15">
+                    <caption><strong>Figure 2.5:</strong> Lucas&ndash;Kanade on <code>CORRIDOR</code> ($15 \times 15$, 64.1% active pixels, max magnitude 16.282).</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_a/corridor_21x21.png" alt="LK Flow CORRIDOR 21x21">
+                    <caption><strong>Figure 2.6:</strong> Lucas&ndash;Kanade on <code>CORRIDOR</code> ($21 \times 21$, 81.1% active pixels, max magnitude 16.399).</caption>
+                </div>
+            </div>
+        </section>
+
+        <!-- SECTION 3: PART B - HORN-SCHUNCK -->
+        <section class="section">
+            <h2>Part B: Global Horn&ndash;Schunck Optical Flow</h2>
+            <p><strong>Overview:</strong> Implemented the global variational Horn&ndash;Schunck solver via <code>horn_schunck_flow</code> minimizing the discrete energy functional combining data fidelity (brightness constancy) with a global first-order spatial smoothness penalty weighted by $\lambda$:</p>
+            <p style="text-align: center; overflow-x: auto;">
+                $$\begin{aligned}
+                E = \sum_{x,y} \left(\frac{\partial I}{\partial x}u + \frac{\partial I}{\partial y}v + \frac{\partial I}{\partial t}\right)^2 + \lambda \sum_{x,y} \Big(&[u(x+1,y)-u(x,y)]^2 + [u(x,y+1)-u(x,y)]^2 \\
+                &+ [v(x+1,y)-v(x,y)]^2 + [v(x,y+1)-v(x,y)]^2\Big)
+                \end{aligned}$$
+            </p>
+            <p>Using 4-neighbor spatial averages $(\bar{u}, \bar{v})$, the fixed-point updates were iterated from zero initialization $(u^0, v^0) = (0, 0)$:</p>
+            <p style="text-align: center;">
+                $$u^{k+1} = \bar{u}^k - \frac{I_x (I_x \bar{u}^k + I_y \bar{v}^k + I_t)}{\lambda + I_x^2 + I_y^2}, \qquad v^{k+1} = \bar{v}^k - \frac{I_y (I_x \bar{u}^k + I_y \bar{v}^k + I_t)}{\lambda + I_x^2 + I_y^2}$$
+            </p>
+
+            <div class="key-learning-box">
+                <h4>Part B Questions:</h4>
+                <ul>
+                    <li><strong>Modifications &amp; Solver Parameters Used:</strong> Evaluated the baseline $\lambda = 150.0$ alongside $\lambda = 25.0$ and $\lambda = 500.0$ across all three datasets. Local averages $(\bar{u}, \bar{v})$ were computed with a 4-neighbor kernel ($0.25$ weights on north/south/east/west neighbors, <code>mode="nearest"</code>). The solver was configured for up to <code>n_iters=800</code> iterations with an early-stopping convergence tolerance of <code>tol=1e-8</code> on the maximum per-iteration change across $u$ and $v$. Quiver plots subsampled vectors (<code>step=4</code>, <code>6</code>, or <code>8</code>) and masked near-zero vectors with magnitude $\le 10^{-6}$.</li>
+                    <li><strong>Does Horn&ndash;Schunck work well for these test images? If not, why?</strong>
+                        <br>&bull; <em>SYNTH (Works very well):</em> Produces a dense, globally consistent translational flow field across the entire frame with zero holes.
+                        <br>&bull; <em>SPHERE (Works well for dense rotational structure, but blurs the object boundary):</em> Captures the coherent rotational vortex across the sphere surface and fills in ambiguous regions, but the global quadratic smoothness penalty causes flow vectors to bleed outward past the silhouette of the sphere into the background.
+                        <br>&bull; <em>CORRIDOR (Fills textureless regions, but underestimates large foreground speeds):</em> Unlike Lucas&ndash;Kanade, Horn&ndash;Schunck successfully interpolates smooth radial expansion across the untextured walls and ceiling. However, because single-scale gradients are computed on $[0, 1]$ normalized intensities without pyramids, large foreground displacements are heavily damped by $\lambda$ in the denominator.
+                    </li>
+                    <li><strong>Trade-offs Between Small vs. Large Smoothness Weights ($\lambda$):</strong>
+                        <br>&bull; <em>Small $\lambda$ (e.g., $\lambda = 25.0$):</em> Prioritizes the brightness constancy data term over spatial regularization. Flow vectors adhere more tightly to local image gradients, preserve sharper transitions near motion boundaries, and retain higher amplitudes ($\max = 0.024883$ on <code>SYNTH</code>, $0.035535$ on <code>SPHERE</code>, $0.598379$ on <code>CORRIDOR</code>), at the cost of higher sensitivity to gradient noise.
+                        <br>&bull; <em>Large $\lambda$ (e.g., $\lambda = 500.0$, with $\lambda = 150.0$ as balanced baseline):</em> Enforces strong global smoothness, diffusing flow information deep into textureless or aperture-ambiguous regions and suppressing noise. However, because spatial gradients on $[0, 1]$ images are small ($I_x^2 + I_y^2 \ll \lambda$), increasing $\lambda$ dominates the denominator $(\lambda + I_x^2 + I_y^2)$, monotonically attenuating peak magnitudes ($\max = 0.001272$ on <code>SYNTH</code>, $0.001883$ on <code>SPHERE</code>, $0.037678$ on <code>CORRIDOR</code>) and blurring motion boundaries across distinct objects.
+                    </li>
+                </ul>
+            </div>
+
+            <table class="math-table">
+                <thead>
+                    <tr>
+                        <th>Dataset</th>
+                        <th>Smoothness ($\lambda$)</th>
+                        <th>Mean Flow Magnitude</th>
+                        <th>Max Flow Magnitude</th>
+                        <th>Behavioral Observation</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><strong>SYNTH</strong></td>
+                        <td>$25.0$</td>
+                        <td>0.013044</td>
+                        <td>0.024883</td>
+                        <td>Responsive to local texture gradients; mild spatial smoothing</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SYNTH</strong></td>
+                        <td>$150.0$ (Baseline)</td>
+                        <td>0.002202</td>
+                        <td>0.004227</td>
+                        <td>Uniform dense flow field across entire frame</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SYNTH</strong></td>
+                        <td>$500.0$</td>
+                        <td>0.000662</td>
+                        <td>0.001272</td>
+                        <td>Strong regularization damping; minimal vector variance</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SPHERE</strong></td>
+                        <td>$25.0$</td>
+                        <td>0.007380</td>
+                        <td>0.035535</td>
+                        <td>Sharper transition near the rotating sphere rim</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SPHERE</strong></td>
+                        <td>$150.0$ (Baseline)</td>
+                        <td>0.001290</td>
+                        <td>0.006225</td>
+                        <td>Smooth rotational vortex extending slightly into background</td>
+                    </tr>
+                    <tr>
+                        <td><strong>SPHERE</strong></td>
+                        <td>$500.0$</td>
+                        <td>0.000390</td>
+                        <td>0.001883</td>
+                        <td>Broad spatial diffusion of rotational field beyond sphere edge</td>
+                    </tr>
+                    <tr>
+                        <td><strong>CORRIDOR</strong></td>
+                        <td>$25.0$</td>
+                        <td>0.095387</td>
+                        <td>0.598379</td>
+                        <td>Strongest radial expansion vectors along high-contrast edges</td>
+                    </tr>
+                    <tr>
+                        <td><strong>CORRIDOR</strong></td>
+                        <td>$150.0$ (Baseline)</td>
+                        <td>0.017323</td>
+                        <td>0.121887</td>
+                        <td>Dense perspective flow filling textureless walls and floor</td>
+                    </tr>
+                    <tr>
+                        <td><strong>CORRIDOR</strong></td>
+                        <td>$500.0$</td>
+                        <td>0.005264</td>
+                        <td>0.037678</td>
+                        <td>Heavily smoothed global field with attenuated peak amplitudes</td>
+                    </tr>
+                </tbody>
+            </table>
+
+            <h3>SYNTH Smoothness Sweep ($\lambda \in \{25, 150, 500\}$)</h3>
+            <div class="grid-3-inline">
+                <div class="img-card">
+                    <img src="outputs/part_b/synth_lam25.png" alt="HS Flow SYNTH lambda=25">
+                    <caption><strong>Figure 3.1:</strong> <code>SYNTH</code> ($\lambda = 25$) &mdash; mean 0.013044, max 0.024883.</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_b/synth_lam150.png" alt="HS Flow SYNTH lambda=150">
+                    <caption><strong>Figure 3.2:</strong> <code>SYNTH</code> ($\lambda = 150$, baseline) &mdash; mean 0.002202, max 0.004227.</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_b/synth_lam500.png" alt="HS Flow SYNTH lambda=500">
+                    <caption><strong>Figure 3.3:</strong> <code>SYNTH</code> ($\lambda = 500$) &mdash; mean 0.000662, max 0.001272.</caption>
+                </div>
+            </div>
+
+            <h3>SPHERE Smoothness Sweep ($\lambda \in \{25, 150, 500\}$)</h3>
+            <div class="grid-3-inline">
+                <div class="img-card">
+                    <img src="outputs/part_b/sphere_lam25.png" alt="HS Flow SPHERE lambda=25">
+                    <caption><strong>Figure 3.4:</strong> <code>SPHERE</code> ($\lambda = 25$) &mdash; mean 0.007380, max 0.035535.</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_b/sphere_lam150.png" alt="HS Flow SPHERE lambda=150">
+                    <caption><strong>Figure 3.5:</strong> <code>SPHERE</code> ($\lambda = 150$, baseline) &mdash; mean 0.001290, max 0.006225.</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_b/sphere_lam500.png" alt="HS Flow SPHERE lambda=500">
+                    <caption><strong>Figure 3.6:</strong> <code>SPHERE</code> ($\lambda = 500$) &mdash; mean 0.000390, max 0.001883.</caption>
+                </div>
+            </div>
+
+            <h3>CORRIDOR Smoothness Sweep ($\lambda \in \{25, 150, 500\}$)</h3>
+            <div class="grid-3-inline">
+                <div class="img-card">
+                    <img src="outputs/part_b/corridor_lam25.png" alt="HS Flow CORRIDOR lambda=25">
+                    <caption><strong>Figure 3.7:</strong> <code>CORRIDOR</code> ($\lambda = 25$) &mdash; mean 0.095387, max 0.598379.</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_b/corridor_lam150.png" alt="HS Flow CORRIDOR lambda=150">
+                    <caption><strong>Figure 3.8:</strong> <code>CORRIDOR</code> ($\lambda = 150$, baseline) &mdash; mean 0.017323, max 0.121887.</caption>
+                </div>
+                <div class="img-card">
+                    <img src="outputs/part_b/corridor_lam500.png" alt="HS Flow CORRIDOR lambda=500">
+                    <caption><strong>Figure 3.9:</strong> <code>CORRIDOR</code> ($\lambda = 500$) &mdash; mean 0.005264, max 0.037678.</caption>
+                </div>
+            </div>
+        </section>
+
+        <!-- SECTION 4: COMPARATIVE DISCUSSION -->
+        <section class="section">
+            <h2>Section 4: Comparative Analysis &mdash; Lucas&ndash;Kanade vs. Horn&ndash;Schunck</h2>
+            <table class="math-table">
+                <thead>
+                    <tr>
+                        <th>Criterion</th>
+                        <th>Lucas&ndash;Kanade (Local)</th>
+                        <th>Horn&ndash;Schunck (Global)</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><strong>Flow Density</strong></td>
+                        <td>Semi-dense; masked where $\lambda_{\min} &lt; 0.01$ ($40.6\%$–$45.6\%$ on <code>SPHERE</code>, $64.1\%$–$81.1\%$ on <code>CORRIDOR</code>, $98.1\%$–$100.0\%$ on <code>SYNTH</code>).</td>
+                        <td>Dense across the entire frame via 4-neighbor spatial averaging.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Aperture Problem</strong></td>
+                        <td>Explicitly rejects rank-1 (1D edge) and rank-0 (flat) windows via eigenvalue thresholding.</td>
+                        <td>Propagates reliable motion from corners/textures into 1D-edge and flat regions via smoothness regularization.</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Motion Boundaries</strong></td>
+                        <td>Preserves sharper cutoffs outside active windows; large windows blur slightly across object rims.</td>
+                        <td>Smoothly diffuses motion across object boundaries (visible around the <code>SPHERE</code> perimeter).</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Computation</strong></td>
+                        <td>Closed-form local $2 \times 2$ solve per pixel via box filtering; fast and non-iterative.</td>
+                        <td>Iterative relaxation up to $800$ steps (tolerance $10^{-8}$) to propagate global smoothness.</td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>
+    </div>
+</body>
+</html>
